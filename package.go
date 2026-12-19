@@ -73,17 +73,29 @@ func New(configure ...func(cfg *Config)) *Package {
 }
 
 // Register 幂等解析配置、初始化默认 HTTP 客户端并将自身注册到 Laravel Go 应用服务容器中。
+// 配置按默认配置 -> app.Env() 环境变量 -> configure 回调的顺序生效。
 func (p *Package) Register(app *laravel.Registrar) error {
 	cfg := DefaultConfig()
+	if app.Env() != nil && strings.TrimSpace(cfg.WSURLEnv) != "" {
+		cfg.DefaultWSURL = strings.TrimSpace(app.Env().String(cfg.WSURLEnv, ""))
+	}
+	envWSURL := cfg.DefaultWSURL
+	defaultEnvName := cfg.WSURLEnv
+
 	for _, change := range p.configure {
 		if change != nil {
 			change(&cfg)
 		}
 	}
-	cfg.DefaultWSURL = strings.TrimSpace(cfg.DefaultWSURL)
-	if cfg.DefaultWSURL == "" && strings.TrimSpace(cfg.WSURLEnv) != "" && app.Env() != nil {
-		cfg.DefaultWSURL = strings.TrimSpace(app.Env().String(cfg.WSURLEnv, ""))
+	if app.Env() != nil && cfg.WSURLEnv != defaultEnvName && cfg.DefaultWSURL == envWSURL {
+		if envName := strings.TrimSpace(cfg.WSURLEnv); envName != "" {
+			cfg.DefaultWSURL = strings.TrimSpace(app.Env().String(envName, ""))
+		} else {
+			cfg.DefaultWSURL = ""
+		}
 	}
+
+	cfg.DefaultWSURL = strings.TrimSpace(cfg.DefaultWSURL)
 	if cfg.DefaultWSURL == "" {
 		cfg.DefaultWSURL = aibot.DefaultWSURL
 	}
@@ -123,9 +135,6 @@ func From(ctx context.Context) *Package {
 func (p *Package) Config() Config {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	if p.cfg.DefaultWSURL == "" {
-		return DefaultConfig()
-	}
 	return p.cfg
 }
 
@@ -143,23 +152,15 @@ func (p *Package) EffectiveWSURL(override string) string {
 // MediaHTTPClient 返回用于下载企微媒体的出站 HTTP 客户端。
 func (p *Package) MediaHTTPClient() *http.Client {
 	p.mu.RLock()
-	c := p.mediaHTTPClient
-	p.mu.RUnlock()
-	if c != nil {
-		return c
-	}
-	return &http.Client{Timeout: 30 * time.Second}
+	defer p.mu.RUnlock()
+	return p.mediaHTTPClient
 }
 
 // WSHTTPClient 返回用于建立 WebSocket 长连接的出站 HTTP 客户端。
 func (p *Package) WSHTTPClient() *http.Client {
 	p.mu.RLock()
-	c := p.wsHTTPClient
-	p.mu.RUnlock()
-	if c != nil {
-		return c
-	}
-	return &http.Client{}
+	defer p.mu.RUnlock()
+	return p.wsHTTPClient
 }
 
 // FetchMedia 使用扩展包托管的 MediaHTTPClient 拉取并按需解密企微媒体。

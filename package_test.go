@@ -1,4 +1,4 @@
-package wecom
+package wecom_test
 
 import (
 	"context"
@@ -12,10 +12,11 @@ import (
 	laravel "go.laravel.com"
 	"go.laravel.com/laraveltest"
 
+	wecom "github.com/runforyou-ai/laravel-go-wecom"
 	"github.com/runforyou-ai/laravel-go-wecom/aibot"
 )
 
-func newTestApp(t *testing.T, extraEnv map[string]string, pkgOpts ...func(*Config)) *laraveltest.Client {
+func newTestApp(t *testing.T, extraEnv map[string]string, pkgOpts ...func(*wecom.Config)) *laraveltest.Client {
 	t.Helper()
 	env := map[string]string{
 		"APP_ENV":              "testing",
@@ -33,17 +34,17 @@ func newTestApp(t *testing.T, extraEnv map[string]string, pkgOpts ...func(*Confi
 		env[k] = v
 	}
 	return laraveltest.New(t, laravel.Options{
-		Packages: []laravel.Package{New(pkgOpts...)},
+		Packages: []laravel.Package{wecom.New(pkgOpts...)},
 	}, laraveltest.Env(env))
 }
 
 func TestPackageRegistrationAndConfig(t *testing.T) {
 	t.Parallel()
 
-	if err := DefaultConfig().Validate(); err != nil {
+	if err := wecom.DefaultConfig().Validate(); err != nil {
 		t.Fatalf("DefaultConfig().Validate() 失败: %v", err)
 	}
-	bad := DefaultConfig()
+	bad := wecom.DefaultConfig()
 	bad.DefaultWSURL = "https://not-ws.example"
 	if err := bad.Validate(); err == nil {
 		t.Fatal("非 ws/wss 地址应校验失败")
@@ -51,18 +52,20 @@ func TestPackageRegistrationAndConfig(t *testing.T) {
 
 	mediaCli := &http.Client{Timeout: 45 * time.Second}
 	wsCli := &http.Client{}
+	var seenEnvWS string
 	app := newTestApp(t, map[string]string{
-		DefaultWSURLEnv: "wss://private-wecom.example/ws",
-		"REDIS_URL":     "redis://127.0.0.1:6379",
-	}, func(cfg *Config) {
+		wecom.DefaultWSURLEnv: "wss://private-wecom.example/ws",
+		"REDIS_URL":           "redis://127.0.0.1:6379",
+	}, func(cfg *wecom.Config) {
+		seenEnvWS = cfg.DefaultWSURL
 		cfg.MediaHTTPClient = mediaCli
 		cfg.WSHTTPClient = wsCli
 	})
-
-	pkg := From(app.Context())
-	if pkg == nil {
-		t.Fatal("wecom.From(ctx) 返回 nil")
+	if seenEnvWS != "wss://private-wecom.example/ws" {
+		t.Fatalf("configure 回调期望先读取到环境变量 WS 地址，实际 %q", seenEnvWS)
 	}
+
+	pkg := wecom.From(app.Context())
 	if pkg.EffectiveWSURL("") != "wss://private-wecom.example/ws" {
 		t.Fatalf("EffectiveWSURL = %q", pkg.EffectiveWSURL(""))
 	}
@@ -78,13 +81,21 @@ func TestPackageRegistrationAndConfig(t *testing.T) {
 	if pkg.Bus(app.Context()) == nil {
 		t.Fatal("配置 REDIS_URL 时 Bus 不应为 nil")
 	}
-	_ = aibot.DefaultWSURL
+
+	clearedApp := newTestApp(t, map[string]string{
+		wecom.DefaultWSURLEnv: "wss://private-wecom.example/ws",
+	}, func(cfg *wecom.Config) {
+		cfg.DefaultWSURL = ""
+	})
+	if got := wecom.From(clearedApp.Context()).EffectiveWSURL(""); got != aibot.DefaultWSURL {
+		t.Fatalf("清空 DefaultWSURL 后期望回退默认地址 %q，实际 %q", aibot.DefaultWSURL, got)
+	}
 }
 
 func TestMemoryBusPubSubAndRequestReply(t *testing.T) {
 	t.Parallel()
 
-	bus := NewMemoryBus()
+	bus := wecom.NewMemoryBus()
 	ctx := context.Background()
 
 	gotPub := make(chan string, 1)
@@ -108,7 +119,7 @@ func TestMemoryBusPubSubAndRequestReply(t *testing.T) {
 		t.Fatal("timeout waiting for pubsub")
 	}
 
-	if _, err := bus.Request(ctx, "wecom.send.none", []byte("hi")); !errors.Is(err, ErrNoResponders) {
+	if _, err := bus.Request(ctx, "wecom.send.none", []byte("hi")); !errors.Is(err, wecom.ErrNoResponders) {
 		t.Fatalf("expected ErrNoResponders, got %v", err)
 	}
 
@@ -143,7 +154,7 @@ func TestSupervisorLifecycleUpdateRestartAndStop(t *testing.T) {
 		runStart = make(chan int32, 4)
 	)
 
-	sup := NewSupervisor(SupervisorOptions[string, botSpec]{
+	sup := wecom.NewSupervisor(wecom.SupervisorOptions[string, botSpec]{
 		SyncInterval:   50 * time.Millisecond,
 		InitialBackoff: 10 * time.Millisecond,
 		Equal: func(a, b botSpec) bool {
@@ -166,7 +177,7 @@ func TestSupervisorLifecycleUpdateRestartAndStop(t *testing.T) {
 			ready()
 			runStart <- n
 			if spec.token == "bad" {
-				return ErrStop
+				return wecom.ErrStop
 			}
 			<-ctx.Done()
 			return ctx.Err()
@@ -186,7 +197,7 @@ func TestSupervisorLifecycleUpdateRestartAndStop(t *testing.T) {
 		t.Fatal("timeout waiting for initial run")
 	}
 
-	// 热更新 welcome 应触发 OnUpdate 且不重启
+	// 热更新 welcome 应触发 OnUpdate 且保持运行。
 	mu.Lock()
 	desired["b1"] = botSpec{token: "t1", welcome: "welcome-2"}
 	mu.Unlock()
@@ -200,7 +211,7 @@ func TestSupervisorLifecycleUpdateRestartAndStop(t *testing.T) {
 		t.Fatal("timeout waiting for OnUpdate")
 	}
 
-	// Restart 应触发第二次运行
+	// Restart 应触发第二次运行。
 	sup.Restart("b1")
 	select {
 	case n := <-runStart:
